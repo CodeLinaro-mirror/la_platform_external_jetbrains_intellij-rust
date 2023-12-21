@@ -1,5 +1,4 @@
 import groovy.xml.XmlParser
-import org.apache.tools.ant.taskdefs.condition.Os.*
 import org.gradle.api.JavaVersion.VERSION_17
 import org.gradle.api.tasks.testing.logging.TestExceptionFormat
 import org.gradle.api.tasks.testing.logging.TestLogEvent
@@ -31,9 +30,9 @@ val baseVersion = when (baseIDE) {
 }
 
 val tomlPlugin = "org.toml.lang"
-val nativeDebugPlugin = "com.intellij.nativeDebug:${prop("nativeDebugPluginVersion")}"
+val nativeDebugPlugin: String by project
 val graziePlugin = "tanvd.grazi"
-val psiViewerPlugin = "PsiViewer:${prop("psiViewerPluginVersion")}"
+val psiViewerPlugin: String by project
 val intelliLangPlugin = "org.intellij.intelliLang"
 val copyrightPlugin = "com.intellij.copyright"
 val javaPlugin = "com.intellij.java"
@@ -50,11 +49,11 @@ val basePluginArchiveName = "intellij-rust"
 
 plugins {
     idea
-    kotlin("jvm") version "1.8.10"
+    kotlin("jvm") version "1.8.22"
     id("org.jetbrains.intellij") version "1.13.1"
     id("org.jetbrains.grammarkit") version "2022.3.1"
     id("net.saliman.properties") version "1.5.2"
-    id("org.gradle.test-retry") version "1.5.2"
+    id("org.gradle.test-retry") version "1.5.3"
 }
 
 idea {
@@ -122,6 +121,7 @@ allprojects {
         buildSearchableOptions { enabled = false }
 
         test {
+            systemProperty("java.awt.headless", "true")
             testLogging {
                 showStandardStreams = prop("showStandardStreams").toBoolean()
                 afterSuite(
@@ -208,10 +208,19 @@ allprojects {
 
         tasks.withType<Test>().configureEach {
             jvmArgs = listOf("-Xmx2g", "-XX:-OmitStackTraceInFastThrow")
+
             // We need to prevent the platform-specific shared JNA library to loading from the system library paths,
             // because otherwise it can lead to compatibility issues.
             // Also note that IDEA does the same thing at startup, and not only for tests.
             systemProperty("jna.nosys", "true")
+
+            // The factory should be set up automatically in `IdeaForkJoinWorkerThreadFactory.setupForkJoinCommonPool`,
+            // but when tests are launched by Gradle this may not happen because Gradle can use the pool earlier.
+            // Setting this factory is critical for `ReadMostlyRWLock` performance, so ensure it is properly set
+            systemProperty(
+                "java.util.concurrent.ForkJoinPool.common.threadFactory",
+                "com.intellij.concurrency.IdeaForkJoinWorkerThreadFactory"
+            )
             if (isTeamcity) {
                 // Make teamcity builds green if only muted tests fail
                 // https://youtrack.jetbrains.com/issue/TW-16784
@@ -273,7 +282,6 @@ project(":plugin") {
         implementation(project(":clion"))
         implementation(project(":debugger"))
         implementation(project(":profiler"))
-        implementation(project(":toml"))
         implementation(project(":copyright"))
         implementation(project(":coverage"))
         implementation(project(":intelliLang"))
@@ -399,16 +407,20 @@ project(":plugin") {
     task<RunIdeTask>("buildEventsScheme") {
         dependsOn(tasks.prepareSandbox)
         args("buildEventsScheme", "--outputFile=${buildDir.resolve("eventScheme.json").absolutePath}", "--pluginId=org.rust.lang")
-        // BACKCOMPAT: 2022.3. Update value to 231 and this comment
+        // BACKCOMPAT: 2023.1. Update value to 232 and this comment
         // `IDEA_BUILD_NUMBER` variable is used by `buildEventsScheme` task to write `buildNumber` to output json.
         // It will be used by TeamCity automation to set minimal IDE version for new events
-        environment("IDEA_BUILD_NUMBER", "223")
+        environment("IDEA_BUILD_NUMBER", "231")
     }
 }
 
 project(":$grammarKitFakePsiDeps")
 
 project(":") {
+    intellij {
+        plugins.set(listOf(tomlPlugin))
+    }
+
     sourceSets {
         main {
             if (channel == "nightly" || channel == "dev") {
@@ -430,7 +442,10 @@ project(":") {
         api("io.github.z4kn4fein:semver:1.4.2") {
             excludeKotlinDeps()
         }
-        testImplementation("com.squareup.okhttp3:mockwebserver:4.10.0")
+        implementation("org.eclipse.jgit:org.eclipse.jgit:6.5.0.202303070854-r") {
+            exclude("org.slf4j")
+        }
+        testImplementation("com.squareup.okhttp3:mockwebserver:4.11.0")
     }
 
     tasks {
@@ -521,8 +536,8 @@ project(":debugger") {
 
     dependencies {
         implementation(project(":"))
-        antlr("org.antlr:antlr4:4.12.0")
-        implementation("org.antlr:antlr4-runtime:4.12.0")
+        antlr("org.antlr:antlr4:4.13.0")
+        implementation("org.antlr:antlr4-runtime:4.13.0")
         testImplementation(project(":", "testOutput"))
     }
     tasks {
@@ -553,26 +568,6 @@ project(":profiler") {
     dependencies {
         implementation(project(":"))
         testImplementation(project(":", "testOutput"))
-    }
-}
-
-project(":toml") {
-    intellij {
-        plugins.set(listOf(tomlPlugin))
-    }
-    dependencies {
-        implementation("org.eclipse.jgit:org.eclipse.jgit:6.4.0.202211300538-r") { exclude("org.slf4j") }
-
-        implementation(project(":"))
-        testImplementation(project(":", "testOutput"))
-    }
-    tasks {
-        // Set custom plugin directory name.
-        // Otherwise, `prepareSandbox`/`prepareTestingSandbox` tasks merge directories
-        // of `toml` plugin and `toml` module because of the same name into single one that's not expected
-        withType<PrepareSandboxTask> {
-            pluginName.set("rust-toml")
-        }
     }
 }
 
@@ -639,78 +634,6 @@ project(":ml-completion") {
         implementation("org.jetbrains.intellij.deps.completion:completion-ranking-rust:0.4.1")
         implementation(project(":"))
         testImplementation(project(":", "testOutput"))
-    }
-}
-
-task("runPrettyPrintersTests") {
-    doLast {
-        val hostPlatform = DefaultNativePlatform.host()
-        val archName = when {
-            hostPlatform.architecture.isAmd64 -> "x64"
-            hostPlatform.architecture.isArm -> "aarch64"
-            else -> error("Unsupported architecture")
-        }
-
-        val lldbPath = when {
-            // TODO: Use `lldb` Python module from CLion distribution
-            isFamily(FAMILY_MAC) -> "/Applications/Xcode.app/Contents/SharedFrameworks/LLDB.framework/Resources/Python"
-            isFamily(FAMILY_UNIX) -> {
-                // BACKCOMPAT: 2022.3
-                if (platformVersion >= 231) {
-                    "$projectDir/deps/${clionVersion.replaceFirst("CL", "clion")}/bin/lldb/linux/$archName/lib/python3.8/site-packages"
-                } else {
-                    "$projectDir/deps/${clionVersion.replaceFirst("CL", "clion")}/bin/lldb/linux/lib/python3.8/site-packages"
-                }
-            }
-            isFamily(FAMILY_WINDOWS) -> "" // `python36._pth` is used below instead
-            else -> error("Unsupported OS")
-        }
-        val runCommand = "cargo run --package pretty_printers_test --bin pretty_printers_test -- lldb $lldbPath"
-        if (isFamily(FAMILY_WINDOWS)) {
-            val lldbBundlePath = "$projectDir\\deps\\${clionVersion.replaceFirst("CL", "clion")}\\bin\\lldb\\win\\x64"
-            // Add path to bundled `lldb` Python module to `._pth` file (which overrides `sys.path`)
-            // TODO: Drop when this is implemented on CLion side
-            "cmd /C echo ../lib/site-packages>> bin/python36._pth".execute(lldbBundlePath)
-            // Create symlink to allow `lldb` Python module perform `import _lldb` inside
-            // TODO: Drop when this is implemented on CLion side
-            "cmd /C mklink $lldbBundlePath\\lib\\site-packages\\lldb\\_lldb.pyd $lldbBundlePath\\bin\\liblldb.dll".execute()
-
-            // Add path to bundled Python 3 to `Settings_windows.toml` (it is not added statically since it requires $projectDir)
-            "cmd /C echo python = \"${lldbBundlePath.replace("\\", "/")}/bin/python.exe\">> Settings_windows.toml".execute("pretty_printers_tests")
-            // Use UTF-8 to properly decode test output in `lldb_batchmode.py`
-            "cmd /C set PYTHONIOENCODING=utf8 & $runCommand".execute("pretty_printers_tests")
-        } else {
-            // TODO: Remove after CLion snapshot builds provide these files with required permissions
-            if (isFamily(FAMILY_MAC)) {
-                val lldbMacBinDir = File("$projectDir/deps/${clionVersion.replaceFirst("CL", "clion")}/bin/lldb/mac")
-                lldbMacBinDir.resolve("lldb").setExecutable(true)
-                lldbMacBinDir.resolve("LLDBFrontend").setExecutable(true)
-                lldbMacBinDir.resolve("LLDB.framework").resolve("LLDB").setExecutable(true)
-            }
-
-            runCommand.execute("pretty_printers_tests")
-        }
-
-        val gdbBinary = when {
-            isFamily(FAMILY_MAC) -> "$projectDir/deps/${clionVersion.replaceFirst("CL", "clion")}/bin/gdb/mac/bin/gdb"
-            isFamily(FAMILY_UNIX) -> {
-                // BACKCOMPAT: 2022.3
-                if (platformVersion >= 231) {
-                    "$projectDir/deps/${clionVersion.replaceFirst("CL", "clion")}/bin/gdb/linux/$archName/bin/gdb"
-                } else {
-                    "$projectDir/deps/${clionVersion.replaceFirst("CL", "clion")}/bin/gdb/linux/bin/gdb"
-                }
-            }
-            isFamily(FAMILY_WINDOWS) -> {
-                println("GDB pretty-printers tests are not supported yet for Windows")
-                return@doLast
-            }
-            else -> error("Unsupported OS")
-        }
-        // TODO: Remove after CLion snapshot builds provide this file with required permissions
-        File(gdbBinary).setExecutable(true)
-
-        "cargo run --package pretty_printers_test --bin pretty_printers_test -- gdb $gdbBinary".execute("pretty_printers_tests")
     }
 }
 

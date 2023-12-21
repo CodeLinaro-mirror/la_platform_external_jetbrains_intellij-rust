@@ -5,22 +5,17 @@
 
 package org.rust
 
-import com.intellij.openapi.module.Module
 import com.intellij.openapi.project.Project
-import com.intellij.openapi.roots.ContentEntry
-import com.intellij.openapi.roots.ModifiableRootModel
 import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.util.SystemInfo
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.openapi.vfs.newvfs.impl.VfsRootAccess
-import com.intellij.testFramework.LightProjectDescriptor
 import com.intellij.testFramework.fixtures.CodeInsightTestFixture
 import com.intellij.util.Urls
 import org.rust.cargo.CfgOptions
 import org.rust.cargo.project.model.RustcInfo
 import org.rust.cargo.project.model.impl.DEFAULT_EDITION_FOR_TESTS
-import org.rust.cargo.project.model.impl.testCargoProjects
 import org.rust.cargo.project.settings.rustSettings
 import org.rust.cargo.project.workspace.*
 import org.rust.cargo.project.workspace.CargoWorkspace.*
@@ -35,8 +30,6 @@ import org.rust.cargo.toolchain.tools.rustup
 import org.rust.cargo.toolchain.wsl.RsWslToolchain
 import org.rust.cargo.util.DownloadResult
 import org.rust.ide.experiments.RsExperiments
-import org.rust.lang.core.macros.MacroExpansionScope
-import org.rust.lang.core.macros.macroExpansionManager
 import org.rust.openapiext.RsPathManager
 import org.rust.stdext.HashCode
 import org.rust.stdext.unwrapOrThrow
@@ -47,8 +40,6 @@ import java.nio.file.Paths
 import java.util.*
 
 object DefaultDescriptor : RustProjectDescriptorBase()
-
-object EmptyDescriptor : LightProjectDescriptor()
 
 object WithStdlibRustProjectDescriptor : WithRustup(DefaultDescriptor)
 
@@ -71,30 +62,17 @@ object WithStdlibWithSymlinkRustProjectDescriptor : WithCustomStdlibRustProjectD
  */
 object WithProcMacroRustProjectDescriptor : WithProcMacros(DefaultDescriptor)
 object WithProcMacroAndDependencyRustProjectDescriptor : WithProcMacros(WithDependencyRustProjectDescriptor)
+object WithProcMacroAndStdlibRustProjectDescriptor : WithProcMacros(WithStdlibRustProjectDescriptor)
 
-open class RustProjectDescriptorBase : LightProjectDescriptor() {
+open class RustProjectDescriptorBase {
 
     open val skipTestReason: String? = null
     open val rustcInfo: RustcInfo? = null
     open val macroExpansionCachingKey: String? = null
 
-    final override fun configureModule(module: Module, model: ModifiableRootModel, contentEntry: ContentEntry) {
-        super.configureModule(module, model, contentEntry)
-        if (skipTestReason != null) return
-
-        val projectDir = contentEntry.file!!
-        val ws = testCargoProject(module, projectDir.url)
-        module.project.testCargoProjects.createTestProject(projectDir, ws, rustcInfo)
-
-        val disposable = module.project.macroExpansionManager
-            .setUnitTestExpansionModeAndDirectory(MacroExpansionScope.ALL, macroExpansionCachingKey.orEmpty())
-        @Suppress("IncorrectParentDisposable") // It's fine for a unit test
-        Disposer.register(module, disposable)
-    }
-
     open fun setUp(fixture: CodeInsightTestFixture) {}
 
-    open fun testCargoProject(module: Module, contentRoot: String): CargoWorkspace {
+    open fun createTestCargoWorkspace(project: Project, contentRoot: String): CargoWorkspace? {
         val packages = listOf(testCargoPackage(contentRoot))
         return CargoWorkspace.deserialize(
             Paths.get("${Urls.newFromIdea(contentRoot).path}/workspace/Cargo.toml"),
@@ -174,6 +152,12 @@ open class RustProjectDescriptorBase : LightProjectDescriptor() {
         Target(crateRootUrl, name, kind, DEFAULT_EDITION_FOR_TESTS, doctest, requiredFeatures = emptyList())
 }
 
+object EmptyDescriptor : RustProjectDescriptorBase() {
+    override fun createTestCargoWorkspace(project: Project, contentRoot: String): CargoWorkspace? {
+        return null
+    }
+}
+
 open class WithRustup(
     private val delegate: RustProjectDescriptorBase,
     private val fetchActualStdlibMetadata: Boolean = false
@@ -240,14 +224,14 @@ open class WithRustup(
         }
     }
 
-    override fun testCargoProject(module: Module, contentRoot: String): CargoWorkspace {
+    override fun createTestCargoWorkspace(project: Project, contentRoot: String): CargoWorkspace {
         val stdlib = if (fetchActualStdlibMetadata) {
-            getOrFetchActualStdlib(module.project)
+            getOrFetchActualStdlib(project)
         } else {
-            getOrFetchHardcodedStdlib(module.project)
+            getOrFetchHardcodedStdlib(project)
         }!!
         val cfgOptions = cfgOptions!!
-        return delegate.testCargoProject(module, contentRoot).withStdlib(stdlib, cfgOptions, rustcInfo)
+        return delegate.createTestCargoWorkspace(project, contentRoot)!!.withStdlib(stdlib, cfgOptions, rustcInfo)
     }
 
     override fun setUp(fixture: CodeInsightTestFixture) {
@@ -265,12 +249,52 @@ open class WithRustup(
 open class WithProcMacros(
     private val delegate: RustProjectDescriptorBase
 ) : RustProjectDescriptorBase() {
+    override val skipTestReason: String?
+        get() = ProcMacroPackageHolder.skipTestReason ?: delegate.skipTestReason
+
+    override val rustcInfo: RustcInfo?
+        get() = delegate.rustcInfo ?: ProcMacroPackageHolder.rustcInfo
+
+    override val macroExpansionCachingKey: String?
+        get() = delegate.macroExpansionCachingKey
+
+    override fun createTestCargoWorkspace(project: Project, contentRoot: String): CargoWorkspace {
+        val procMacroPackage1 = ProcMacroPackageHolder.getOrFetchMacroPackage(project)
+        check(procMacroPackage1 != null) { "Proc macro crate is not compiled successfully" }
+        return delegate.createTestCargoWorkspace(project, contentRoot)!!.withImplicitDependency(procMacroPackage1)
+    }
+
+    override fun setUp(fixture: CodeInsightTestFixture) {
+        delegate.setUp(fixture)
+    }
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (javaClass != other?.javaClass) return false
+
+        other as WithProcMacros
+
+        if (delegate != other.delegate) return false
+
+        return true
+    }
+
+    override fun hashCode(): Int {
+        return delegate.hashCode()
+    }
+
+    companion object {
+        const val TEST_PROC_MACROS: String = "test-proc-macros"
+    }
+}
+
+private object ProcMacroPackageHolder {
     private val toolchain: RsToolchainBase? by lazy { RsToolchainBase.suggest() }
 
     private var procMacroPackageIsInitialized: Boolean = false
     private var procMacroPackage: Package? = null
 
-    override val skipTestReason: String?
+    val skipTestReason: String?
         get() {
             if (toolchain == null) {
                 return "No toolchain"
@@ -279,47 +303,36 @@ open class WithProcMacros(
                 System.getenv("CI") == null) {
                 return "no native-helper executable"
             }
-            return delegate.skipTestReason
+            return null
         }
 
-    override val rustcInfo: RustcInfo? by lazy {
-        delegate.rustcInfo ?: toolchain?.getRustcInfo()
+    val rustcInfo: RustcInfo? by lazy {
+        toolchain?.getRustcInfo()
     }
 
-    private fun getOrFetchMacroPackage(project: Project): Package? = if (procMacroPackageIsInitialized) {
+    fun getOrFetchMacroPackage(project: Project): Package? = if (procMacroPackageIsInitialized) {
         procMacroPackage
     } else {
         procMacroPackageIsInitialized = true
         val disposable = Disposer.newDisposable("testCargoProject")
         try {
             setExperimentalFeatureEnabled(RsExperiments.EVALUATE_BUILD_SCRIPTS, true, disposable)
-            val testProcMacroProjectPath = Path.of("testData/$TEST_PROC_MACROS")
-            fullyRefreshDirectoryInUnitTests(LocalFileSystem.getInstance().findFileByNioFile(testProcMacroProjectPath)!!)
+            val testProcMacroProjectPath = Path.of("testData/${WithProcMacros.TEST_PROC_MACROS}")
+            val virtualFile = LocalFileSystem.getInstance().refreshAndFindFileByNioFile(testProcMacroProjectPath)
+                ?: error("test-proc-macros project is not found in the VFS! " +
+                    "Absolute path: ${testProcMacroProjectPath.toAbsolutePath()}")
+            fullyRefreshDirectoryInUnitTests(virtualFile)
             val (testProcMacroProject, _) = toolchain!!.cargo().fullProjectDescription(
                 project,
                 testProcMacroProjectPath,
                 rustcVersion = rustcInfo?.version,
             ).unwrapOrThrow()
-            procMacroPackage = testProcMacroProject.packages.find { it.name == TEST_PROC_MACROS }!!
+            procMacroPackage = testProcMacroProject.packages.find { it.name == WithProcMacros.TEST_PROC_MACROS }!!
                 .copy(origin = PackageOrigin.DEPENDENCY)
             procMacroPackage
         } finally {
             Disposer.dispose(disposable)
         }
-    }
-
-    override fun testCargoProject(module: Module, contentRoot: String): CargoWorkspace {
-        val procMacroPackage1 = getOrFetchMacroPackage(module.project)
-        check(procMacroPackage1 != null) { "Proc macro crate is not compiled successfully" }
-        return delegate.testCargoProject(module, contentRoot).withImplicitDependency(procMacroPackage1)
-    }
-
-    override fun setUp(fixture: CodeInsightTestFixture) {
-        delegate.setUp(fixture)
-    }
-
-    companion object {
-        const val TEST_PROC_MACROS: String = "test-proc-macros"
     }
 }
 
@@ -334,9 +347,10 @@ open class WithCustomStdlibRustProjectDescriptor(
             return delegate.skipTestReason
         }
 
-    override fun testCargoProject(module: Module, contentRoot: String): CargoWorkspace {
-        val stdlib = StandardLibrary.fromPath(module.project, explicitStdlibPath()!!, rustcInfo)!!
-        return delegate.testCargoProject(module, contentRoot).withStdlib(stdlib, CfgOptions.DEFAULT)
+    override fun createTestCargoWorkspace(project: Project, contentRoot: String): CargoWorkspace? {
+        val path = explicitStdlibPath() ?: return null
+        val stdlib = StandardLibrary.fromPath(project, path, rustcInfo)!!
+        return delegate.createTestCargoWorkspace(project, contentRoot)!!.withStdlib(stdlib, CfgOptions.DEFAULT)
     }
 
     override fun setUp(fixture: CodeInsightTestFixture) {
@@ -349,7 +363,7 @@ open class WithCustomStdlibRustProjectDescriptor(
 
 object WithDependencyRustProjectDescriptor : RustProjectDescriptorBase() {
 
-    override fun testCargoProject(module: Module, contentRoot: String): CargoWorkspace {
+    override fun createTestCargoWorkspace(project: Project, contentRoot: String): CargoWorkspace {
         val testProcMacroArtifact1 = CargoWorkspaceData.ProcMacroArtifact(
             Path.of("/test/proc_macro_artifact"), // The file does not exists
             HashCode.compute("test")
@@ -430,7 +444,7 @@ object WithDependencyRustProjectDescriptor : RustProjectDescriptorBase() {
 }
 
 private class WithStdlibLikeDependencyRustProjectDescriptor : RustProjectDescriptorBase() {
-    override fun testCargoProject(module: Module, contentRoot: String): CargoWorkspace {
+    override fun createTestCargoWorkspace(project: Project, contentRoot: String): CargoWorkspace {
         val packages = listOf(
             testCargoPackage(contentRoot),
             externalPackage("$contentRoot/core", "lib.rs", "core"),

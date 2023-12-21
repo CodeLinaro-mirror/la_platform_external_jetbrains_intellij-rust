@@ -21,6 +21,9 @@ import org.rust.lang.core.psi.RsPatBinding
 import org.rust.lang.core.psi.RsPathExpr
 import org.rust.lang.core.psi.ext.ancestorOrSelf
 import org.rust.openapiext.toPsiFile
+import org.rust.stdext.RsResult
+import org.rust.stdext.unwrapOrThrow
+import java.util.*
 
 class RsEvaluator(frame: CidrStackFrame) : CidrEvaluator(frame) {
     override fun getExpressionRangeAtOffset(
@@ -41,7 +44,14 @@ class RsEvaluator(frame: CidrStackFrame) : CidrEvaluator(frame) {
     }
 
     override fun doEvaluate(driver: DebuggerDriver, position: XSourcePosition?, expr: XExpression): CidrEvaluatedValue {
-        val v = driver.evaluate(myFrame.thread, myFrame.frame, expr.expression)
-        return CidrEvaluatedValue(v, myFrame.process, position, myFrame, expr.expression)
+        val project = myFrame.process.project
+        val result = try {
+            val v = driver.evaluate(myFrame.thread, myFrame.frame, expr.expression)
+            RsResult.Ok(CidrEvaluatedValue(v, myFrame.process, position, myFrame, expr.expression))
+        } catch (e: Throwable) {
+            RsResult.Err(e)
+        }
+        return result.unwrapOrThrow()
     }
+
 }

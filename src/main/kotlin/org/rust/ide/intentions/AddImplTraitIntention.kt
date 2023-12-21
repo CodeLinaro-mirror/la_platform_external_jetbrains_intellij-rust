@@ -15,7 +15,8 @@ import com.intellij.openapi.project.Project
 import com.intellij.psi.PsiElement
 import com.intellij.psi.PsiFile
 import com.intellij.psi.SmartPsiElementPointer
-import org.rust.ide.inspections.fixes.insertGenericArgumentsIfNeeded
+import org.rust.RsBundle
+import org.rust.ide.fixes.insertGenericArgumentsIfNeeded
 import org.rust.ide.refactoring.implementMembers.generateMissingTraitMembers
 import org.rust.ide.utils.PsiInsertionPlace
 import org.rust.ide.utils.template.newTemplateBuilder
@@ -24,7 +25,7 @@ import org.rust.lang.core.psi.ext.*
 import org.rust.openapiext.createSmartPointer
 
 class AddImplTraitIntention : RsElementBaseIntentionAction<AddImplTraitIntention.Context>() {
-    override fun getText() = "Implement trait"
+    override fun getText() = RsBundle.message("intention.name.implement.trait")
     override fun getFamilyName() = text
 
     class Context(
@@ -75,7 +76,7 @@ class AddImplTraitIntention : RsElementBaseIntentionAction<AddImplTraitIntention
             null
         }
 
-        generateMissingTraitMembers(impl, editor)
+        generateMissingTraitMembers(impl, traitRef, editor)
 
         showGenericArgumentsTemplate(
             editor,

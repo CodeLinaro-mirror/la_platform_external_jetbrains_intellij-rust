@@ -98,7 +98,7 @@ class ScopedBaseCompletionEntity(private val scopeEntry: ScopeEntry) : Completio
 
     override fun createBaseLookupElement(context: RsCompletionContext): LookupElementBuilder {
         val subst = context.lookup?.ctx?.getSubstitution(scopeEntry) ?: emptySubstitution
-        return element.getLookupElementBuilder(scopeEntry.name, subst)
+        return element.getLookupElementBuilder(context, scopeEntry.name, subst)
     }
 
     companion object {
@@ -159,7 +159,7 @@ fun createLookupElement(
     return lookup.toRsLookupElement(properties)
 }
 
-private fun RsInferenceContext.getSubstitution(scopeEntry: ScopeEntry): Substitution =
+fun RsInferenceContext.getSubstitution(scopeEntry: ScopeEntry): Substitution =
     when (scopeEntry) {
         is AssocItemScopeEntryBase<*> ->
             instantiateMethodOwnerSubstitution(scopeEntry)
@@ -193,21 +193,30 @@ fun LookupElementBuilder.toRsLookupElement(properties: RsLookupElementProperties
 fun LookupElementBuilder.toKeywordElement(keywordKind: KeywordKind = KeywordKind.KEYWORD): LookupElement =
     toRsLookupElement(RsLookupElementProperties(keywordKind = keywordKind))
 
-private fun RsElement.getLookupElementBuilder(scopeName: String, subst: Substitution): LookupElementBuilder {
+private fun RsElement.getLookupElementBuilder(context: RsCompletionContext, scopeName: String, subst: Substitution): LookupElementBuilder {
     val isProcMacroDef = this is RsFunction && isProcMacroDef
     val base = LookupElementBuilder.createWithSmartPointer(scopeName, this)
         .withIcon(if (this is RsFile) RsIcons.MODULE else this.getIcon(0))
         .withStrikeoutness(this is RsDocAndAttributeOwner && queryAttributes.deprecatedAttribute != null)
 
     return when (this) {
-        is RsMod -> if (scopeName == "self" || scopeName == "super" || scopeName == "crate") {
+        is RsMod -> if (shouldAppendDoubleColonToMod(context.context, scopeName)) {
             base.withTailText("::")
         } else {
             base
         }
 
-        is RsConstant -> base
-            .withTypeText(typeReference?.getStubOnlyText(subst))
+        is RsConstant -> {
+            val tailText = run {
+                val expr = expr ?: return@run null
+                val expectedTy = typeReference?.normType ?: expr.type
+                val text = expr.getStubOnlyText(subst, expectedTy)
+                if (text == "{}") null else " = $text"
+            }
+            base
+                .withTypeText(typeReference?.getStubOnlyText(subst))
+                .withTailText(tailText)
+        }
         is RsConstParameter -> base
             .withTypeText(typeReference?.getStubOnlyText(subst))
         is RsFieldDecl -> base
@@ -271,7 +280,12 @@ open class RsDefaultInsertHandler : InsertHandler<LookupElement> {
     ) {
         val document = context.document
 
-        if (element is RsNameIdentifierOwner && !RsNamesValidator.isIdentifier(scopeName) && scopeName !in CAN_NOT_BE_ESCAPED) {
+        val shouldEscapeName = element is RsNameIdentifierOwner
+            && !RsNamesValidator.isIdentifier(scopeName)
+            && scopeName.canBeEscaped
+            /** Hack for [RsCommonCompletionProvider.addIteratorMethods] */
+            && !scopeName.startsWith("iter().")
+        if (shouldEscapeName) {
             document.insertString(context.startOffset, RS_RAW_PREFIX)
             context.commitDocument() // Fixed PSI element escape
         }
@@ -286,15 +300,8 @@ open class RsDefaultInsertHandler : InsertHandler<LookupElement> {
 
         when (element) {
             is RsMod -> {
-                when (scopeName) {
-                    "self",
-                    "super" -> {
-                        val inSelfParam = context.getElementOfType<RsSelfParameter>() != null
-                        if (!(context.isInUseGroup || inSelfParam)) {
-                            context.addSuffix("::")
-                        }
-                    }
-                    "crate" -> context.addSuffix("::")
+                if (shouldAppendDoubleColonToMod(context.getElementOfType<RsPath>(), scopeName)) {
+                    context.addSuffix("::")
                 }
             }
 
@@ -433,6 +440,12 @@ private fun InsertionContext.doNotAddOpenParenCompletionChar() {
 
 inline fun <reified T : PsiElement> InsertionContext.getElementOfType(strict: Boolean = false): T? =
     PsiTreeUtil.findElementOfClassAtOffset(file, tailOffset - 1, T::class.java, strict)
+
+private fun shouldAppendDoubleColonToMod(element: PsiElement?, scopeName: String): Boolean {
+    return (scopeName == "crate" || scopeName  == "self" || scopeName == "super")
+        && element?.parent?.parent !is RsUseGroup
+        && element?.parent !is RsVisRestriction
+}
 
 private val InsertionContext.isInUseGroup: Boolean
     get() = getElementOfType<RsUseGroup>() != null

@@ -11,6 +11,7 @@ import com.intellij.lang.documentation.DocumentationMarkup
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.options.advanced.AdvancedSettings
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.util.NlsSafe
 import com.intellij.psi.*
 import org.jetbrains.annotations.TestOnly
 import org.rust.cargo.project.workspace.PackageOrigin.*
@@ -37,9 +38,10 @@ import java.util.function.Consumer
 class RsDocumentationProvider : AbstractDocumentationProvider() {
 
     override fun generateDoc(element: PsiElement, originalElement: PsiElement?): String? {
-        val buffer = StringBuilder()
+        @NlsSafe val buffer = StringBuilder()
         when (element) {
             is RsTypeParameter -> definition(buffer) { generateDoc(element, it) }
+            is RsConstParameter -> definition(buffer) { generateDoc(element, it) }
             is RsDocAndAttributeOwner -> generateDoc(element, buffer)
             is RsPatBinding -> definition(buffer) { generateDoc(element, it) }
             is RsPath -> generateDoc(element, buffer)
@@ -48,20 +50,25 @@ class RsDocumentationProvider : AbstractDocumentationProvider() {
         return if (buffer.isEmpty()) null else buffer.toString()
     }
 
-    override fun getQuickNavigateInfo(element: PsiElement, originalElement: PsiElement?): String? = buildString {
-        when (element) {
-            is RsPatBinding -> generateDoc(element, this)
-            is RsTypeParameter -> generateDoc(element, this)
-            is RsConstant -> this += element.presentationInfo?.quickDocumentationText
-            is RsMod -> this += element.presentationInfo?.quickDocumentationText
-            is RsItemElement,
-            is RsMacro -> {
-                (element as RsDocAndAttributeOwner).header(this)
-                element.signature(this)
+    override fun getQuickNavigateInfo(element: PsiElement, originalElement: PsiElement?): String? {
+        @NlsSafe val string = buildString {
+            when (element) {
+                is RsPatBinding -> generateDoc(element, this)
+                is RsTypeParameter -> generateDoc(element, this)
+                is RsConstParameter -> generateDoc(element, this)
+                is RsConstant -> this += element.presentationInfo?.quickDocumentationText
+                is RsMod -> this += element.presentationInfo?.quickDocumentationText
+                is RsItemElement,
+                is RsMacro -> {
+                    (element as RsDocAndAttributeOwner).header(this)
+                    element.signature(this)
+                }
+
+                is RsNamedElement -> this += element.presentationInfo?.quickDocumentationText
+                else -> return null
             }
-            is RsNamedElement -> this += element.presentationInfo?.quickDocumentationText
-            else -> return null
         }
+        return string
     }
 
     override fun collectDocComments(file: PsiFile, sink: Consumer<in PsiDocCommentBase>) {
@@ -110,11 +117,23 @@ class RsDocumentationProvider : AbstractDocumentationProvider() {
         element.typeReference?.generateDocumentation(buffer, " = ")
     }
 
+    private fun generateDoc(element: RsConstParameter, buffer: StringBuilder) {
+        val name = element.name ?: return
+        buffer += "const parameter "
+        buffer.b { it += name }
+        element.typeReference?.generateDocumentation(buffer, ": ")
+        element.expr?.generateDocumentation(buffer, " = ")
+    }
+
     private fun generateDoc(element: RsPath, buffer: StringBuilder) {
         val primitive = TyPrimitive.fromPath(element) ?: return
         val primitiveDocs = element.project.findFileInStdCrate("primitive_docs.rs") ?: return
 
         val mod = primitiveDocs.childrenOfType<RsModItem>().find {
+            it.queryAttributes.hasAttributeWithValue("rustc_doc_primitive", primitive.name) ||
+            // BACKCOMPAT: Rust 1.71.
+            // Since Rust 1.71 `#[doc(primitive = "primitive_name")]` is replace with `#[rustc_doc_primitive = "primitive_name"]`
+            // https://github.com/rust-lang/rust/commit/364e961417c4308f8a1d3b7ec69ead9d98af2a01
             it.queryAttributes.hasAttributeWithKeyValue("doc", "primitive", primitive.name)
         } ?: return
 
@@ -266,7 +285,7 @@ class RsDocumentationProvider : AbstractDocumentationProvider() {
     }
 }
 
-private const val EXTERNAL_DOCUMENTATION_URL_SETTING_KEY: String = "org.rust.external.doc.url"
+const val EXTERNAL_DOCUMENTATION_URL_SETTING_KEY: String = "org.rust.external.doc.url"
 
 /**
  * Returns the base URL used for creating external code and crate documentation links.
@@ -398,7 +417,7 @@ private val RsItemElement.declarationModifiers: List<String>
                 }
                 if (isActuallyExtern) {
                     modifiers += "extern"
-                    abiName?.let { modifiers += "\"$it\"" }
+                    literalAbiName?.let { modifiers += "\"$it\"" }
                 }
                 modifiers += "fn"
             }
@@ -466,7 +485,8 @@ private fun PsiElement.generateDocumentation(buffer: StringBuilder, prefix: Stri
             }
             (bound.lifetime ?: bound.traitRef)?.generateDocumentation(buffer)
         }
-        is RsTypeArgumentList -> (lifetimeList + typeReferenceList + assocTypeBindingList)
+        is RsTypeArgumentList -> (lifetimeList + typeReferenceList + exprList + assocTypeBindingList)
+            .sortedBy { it.startOffset }
             .joinToWithBuffer(buffer, ", ", "&lt;", "&gt;") { generateDocumentation(it) }
         is RsTypeParameterList -> getGenericParameters()
             .joinToWithBuffer(buffer, ", ", "&lt;", "&gt;") { generateDocumentation(it) }

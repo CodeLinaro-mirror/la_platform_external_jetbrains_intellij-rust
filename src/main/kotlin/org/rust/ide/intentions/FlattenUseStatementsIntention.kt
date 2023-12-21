@@ -8,6 +8,8 @@ package org.rust.ide.intentions
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.project.Project
 import com.intellij.psi.PsiElement
+import org.rust.RsBundle
+import org.rust.ide.intentions.util.macros.InvokeInside
 import org.rust.lang.core.psi.*
 import org.rust.lang.core.psi.ext.*
 import org.rust.openapiext.moveCaretToOffset
@@ -30,8 +32,10 @@ import org.rust.openapiext.moveCaretToOffset
  * ```
  */
 class FlattenUseStatementsIntention : RsElementBaseIntentionAction<FlattenUseStatementsIntention.Context>() {
-    override fun getText() = "Flatten use statements"
+    override fun getText() = RsBundle.message("intention.name.flatten.use.statements")
     override fun getFamilyName() = text
+
+    override val attributeMacroHandlingStrategy: InvokeInside get() = InvokeInside.MACRO_CALL
 
     interface Context {
         val useSpecks: List<RsUseSpeck>
